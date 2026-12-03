@@ -143,19 +143,8 @@ func (l *Launcher) Start(ctx context.Context, sessionID, transcript, cwd, title 
 	return l.run(sessionID, filepath.Dir(transcript), cwd, opts, "--resume", sessionID, "--remote-control", title)
 }
 
-// bridgeWorktree matches the worktree the Claude app creates for a Remote Control session
-// (".claude/worktrees/bridge-cse_<id>"), where <id> is the session's claude.ai id.
-var bridgeWorktree = regexp.MustCompile(`^bridge-cse[_-]([A-Za-z0-9]+)$`)
-
-// cloudSessionID returns the claude.ai id ("session_…") of a session the Claude app started in
-// its own worktree, or "" for any other folder.
-func cloudSessionID(cwd string) string {
-	m := bridgeWorktree.FindStringSubmatch(filepath.Base(cwd))
-	if m == nil || filepath.Base(filepath.Dir(cwd)) != "worktrees" {
-		return ""
-	}
-	return "session_" + m[1]
-}
+// cloudSessionID returns the claude.ai id of a session the Claude app started in its own worktree.
+func cloudSessionID(cwd string) string { return transcripts.CloudSessionID(cwd) }
 
 // bridgeCwd finds an app worktree among the folders a transcript was written from.
 var bridgeCwd = regexp.MustCompile(`"cwd":("[^"]*[/\\]\.claude[/\\]worktrees[/\\]bridge-cse[_-][A-Za-z0-9]+")`)

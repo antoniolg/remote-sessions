@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"github.com/antoniolg/remote-sessions/internal/cloud"
 	"io"
 	"log"
 	"net/http"
@@ -29,6 +30,8 @@ type Server struct {
 	Store    *transcripts.Store
 	Agents   *claude.Agents
 	Launcher *launcher.Launcher
+	// Titles has the names the Claude app shows for its sessions (nil: transcript titles only).
+	Titles *cloud.Titles
 	// Home limits the folders a phone can browse and start sessions in (the user's home by default).
 	Home string
 }
@@ -123,10 +126,18 @@ func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": s.ID, "name": s.Name, "version": s.Version})
 }
 
+// title is the name the Claude app shows for a session it started, else the transcript's title.
+func (s *Server) title(summary transcripts.Summary) string {
+	if title := s.Titles.Title(transcripts.CloudSessionID(summary.Cwd)); title != "" {
+		return transcripts.Clip(title, 120)
+	}
+	return summary.Title()
+}
+
 func (s *Server) present(summary transcripts.Summary, agents map[string]claude.Agent) session {
 	out := session{
 		ID:         summary.ID,
-		Title:      summary.Title(),
+		Title:      s.title(summary),
 		LastPrompt: nullable(transcripts.Clip(summary.LastPrompt, 200)),
 		Cwd:        nullable(summary.Cwd),
 		Project:    nullable(summary.Project()),
@@ -167,12 +178,13 @@ func openRemoteURL(summary transcripts.Summary, agent claude.Agent) string {
 	return ""
 }
 
-func (s *Server) list(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	summaries, err := s.Store.List()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "Could not read the Claude Code conversations: "+err.Error())
 		return
 	}
+	s.Titles.Refresh(r.Context())
 	agents := s.Agents.Running()
 	sessions := make([]session, 0, len(summaries))
 	for _, summary := range summaries {
