@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -117,7 +118,35 @@ func (l *Launcher) Start(ctx context.Context, sessionID, transcript, cwd, title 
 	if info, err := os.Stat(cwd); err != nil || !info.IsDir() {
 		cwd, _ = os.UserHomeDir()
 	}
+	// A session the Claude app started in its own worktree reattaches to its claude.ai session, so
+	// the app keeps it under its folder: `--resume --remote-control` would publish it as a new
+	// session with no folder. If that fails (the claude.ai session is gone), resume as before.
+	if id := cloudSessionID(cwd); id != "" {
+		m, err := l.run(sessionID, filepath.Dir(transcript), cwd, opts, "remote-control", "--session-id", id)
+		if err == nil || errors.Is(err, ErrTrustRequired) || errors.Is(err, ErrFolderAccess) {
+			return m, err
+		}
+		l.mu.Lock()
+		if l.sessions[sessionID] == m {
+			delete(l.sessions, sessionID)
+		}
+		l.mu.Unlock()
+	}
 	return l.run(sessionID, filepath.Dir(transcript), cwd, opts, "--resume", sessionID, "--remote-control", title)
+}
+
+// bridgeWorktree matches the worktree the Claude app creates for a Remote Control session
+// (".claude/worktrees/bridge-cse_<id>"), where <id> is the session's claude.ai id.
+var bridgeWorktree = regexp.MustCompile(`^bridge-cse[_-]([A-Za-z0-9]+)$`)
+
+// cloudSessionID returns the claude.ai id ("session_…") of a session the Claude app started in
+// its own worktree, or "" for any other folder.
+func cloudSessionID(cwd string) string {
+	m := bridgeWorktree.FindStringSubmatch(filepath.Base(cwd))
+	if m == nil || filepath.Base(filepath.Dir(cwd)) != "worktrees" {
+		return ""
+	}
+	return "session_" + m[1]
 }
 
 // Create starts a new session in cwd with Remote Control and waits for its claude.ai URL.
