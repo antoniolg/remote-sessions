@@ -51,20 +51,26 @@ func TestEnsureWorktreeRecreates(t *testing.T) {
 	run("init", "-q", "-b", "main")
 	run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init")
 	wt := filepath.Join(root, ".claude", "worktrees", "bridge-cse_01ABC")
-	if err := ensureWorktree(wt); err != nil {
-		t.Fatal(err)
+	if got, err := ensureWorktree(wt); err != nil || got != wt {
+		t.Fatal(got, err)
 	}
 	if _, err := os.Stat(filepath.Join(wt, ".git")); err != nil {
 		t.Fatalf("worktree not created: %v", err)
 	}
-	if err := ensureWorktree(wt); err != nil { // already there
-		t.Fatal(err)
+	if got, err := ensureWorktree(wt); err != nil || got != wt { // already there
+		t.Fatal(got, err)
 	}
 	run("worktree", "remove", wt) // archive deleted the folder, branch kept
-	if err := ensureWorktree(wt); err != nil {
-		t.Fatalf("recreate on existing branch: %v", err)
+	if got, err := ensureWorktree(wt); err != nil || got != wt {
+		t.Fatalf("recreate on existing branch: %v %v", got, err)
 	}
-	if err := ensureWorktree(filepath.Join(root, "elsewhere")); err == nil {
+	// The branch checked out under another spelling of the folder: reuse that worktree.
+	other := filepath.Join(root, ".claude", "worktrees", "bridge-cse-01ABC")
+	run("worktree", "move", wt, other)
+	if got, err := ensureWorktree(wt); err != nil || got != other {
+		t.Fatalf("reuse moved worktree: got %q, %v", got, err)
+	}
+	if _, err := ensureWorktree(filepath.Join(root, "elsewhere")); err == nil {
 		t.Fatal("expected error for a non-worktree path")
 	}
 }
