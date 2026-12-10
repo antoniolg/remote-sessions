@@ -11,8 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -114,10 +117,100 @@ func (l *Launcher) Start(ctx context.Context, sessionID, transcript, cwd, title 
 		l.mu.Unlock()
 		close(wait)
 	}()
+	// A session the Claude app started in its own worktree reattaches to its claude.ai session in
+	// that worktree, so the app keeps it under its folder: `--resume --remote-control` would publish
+	// it as a new session with no folder. Archiving in the app can delete the worktree, so it is
+	// recreated first. If that fails (or the claude.ai session is gone), resume as before.
+	if id, dir := bridgeSession(cwd, transcript); id != "" {
+		if dir, err := ensureWorktree(dir); err != nil {
+			log.Printf("remote-control %s: recreate worktree %s: %v", sessionID, dir, err)
+		} else {
+			m, err := l.run(sessionID, filepath.Dir(transcript), dir, opts, "remote-control", "--session-id", id)
+			if err == nil || errors.Is(err, ErrTrustRequired) || errors.Is(err, ErrFolderAccess) {
+				return m, err
+			}
+			log.Printf("remote-control %s: reattach %s failed, resuming instead: %v", sessionID, id, err)
+			l.mu.Lock()
+			if l.sessions[sessionID] == m {
+				delete(l.sessions, sessionID)
+			}
+			l.mu.Unlock()
+		}
+	}
 	if info, err := os.Stat(cwd); err != nil || !info.IsDir() {
 		cwd, _ = os.UserHomeDir()
 	}
 	return l.run(sessionID, filepath.Dir(transcript), cwd, opts, "--resume", sessionID, "--remote-control", title)
+}
+
+// cloudSessionID returns the claude.ai id of a session the Claude app started in its own worktree.
+func cloudSessionID(cwd string) string { return transcripts.CloudSessionID(cwd) }
+
+// bridgeCwd finds an app worktree among the folders a transcript was written from.
+var bridgeCwd = regexp.MustCompile(`"cwd":("[^"]*[/\\]\.claude[/\\]worktrees[/\\]bridge-cse[_-][A-Za-z0-9]+")`)
+
+// bridgeSession returns the claude.ai id and worktree of a session the Claude app started in its
+// own worktree: cwd itself, or else the latest such folder in the transcript (a resume after the
+// worktree was deleted moves the session to another folder).
+func bridgeSession(cwd, transcript string) (id, dir string) {
+	if id := cloudSessionID(cwd); id != "" {
+		return id, cwd
+	}
+	data, err := os.ReadFile(transcript)
+	if err != nil {
+		return "", ""
+	}
+	matches := bridgeCwd.FindAllSubmatch(data, -1)
+	if len(matches) == 0 {
+		return "", ""
+	}
+	var path string
+	if json.Unmarshal(matches[len(matches)-1][1], &path) != nil {
+		return "", ""
+	}
+	return cloudSessionID(path), path
+}
+
+// ensureWorktree returns the worktree to reattach in: dir itself, the worktree that already has its
+// branch checked out under another path, or dir recreated (archiving can delete it) on its old
+// branch if it survived or on a new one from the repository's HEAD.
+func ensureWorktree(dir string) (string, error) {
+	if info, err := os.Stat(dir); err == nil && info.IsDir() {
+		return dir, nil
+	}
+	worktrees := filepath.Dir(dir)
+	root := filepath.Dir(filepath.Dir(worktrees))
+	if filepath.Base(worktrees) != "worktrees" || filepath.Base(filepath.Dir(worktrees)) != ".claude" {
+		return "", fmt.Errorf("not an app worktree: %s", dir)
+	}
+	if info, err := os.Stat(root); err != nil || !info.IsDir() {
+		return "", fmt.Errorf("repository %s is gone", root)
+	}
+	git := func(args ...string) (string, error) {
+		out, err := exec.Command("git", append([]string{"-C", root}, args...)...).CombinedOutput()
+		if err != nil {
+			return "", fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		}
+		return string(out), nil
+	}
+	_, _ = git("worktree", "prune")
+	branch := "worktree-" + filepath.Base(dir)
+	if list, err := git("worktree", "list", "--porcelain"); err == nil {
+		path := ""
+		for _, line := range strings.Split(list, "\n") {
+			if p, ok := strings.CutPrefix(line, "worktree "); ok {
+				path = p
+			} else if line == "branch refs/heads/"+branch && path != "" {
+				return path, nil
+			}
+		}
+	}
+	if _, err := git("rev-parse", "--verify", "--quiet", "refs/heads/"+branch); err == nil {
+		_, err := git("worktree", "add", dir, branch)
+		return dir, err
+	}
+	_, err := git("worktree", "add", "-b", branch, dir, "HEAD")
+	return dir, err
 }
 
 // Create starts a new session in cwd with Remote Control and waits for its claude.ai URL.
