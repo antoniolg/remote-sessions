@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/antoniolg/remote-sessions/internal/cloud"
 	"io"
 	"log"
 	"net/http"
@@ -69,6 +70,7 @@ func serve(args []string) error {
 	api := &server.Server{
 		ID: cfg.ID, Name: cfg.ComputerName(), Version: version, Token: cfg.Token,
 		Store: store, Agents: &claude.Agents{Bin: claudeBin}, Launcher: launch,
+		Titles: cloud.NewTitles(),
 	}
 	go requestFolderAccess(store)
 	httpServer := &http.Server{

@@ -151,3 +151,22 @@ func TestRemoteControlNotices(t *testing.T) {
 		t.Fatal("a notice from before the process started counted as active")
 	}
 }
+
+func TestProjectAndCloudSessionIDForAppWorktrees(t *testing.T) {
+	wt := Summary{Cwd: "/home/u/Developer/loop/.claude/worktrees/bridge-cse_01ABC"}
+	if got := wt.Project(); got != "loop" {
+		t.Fatalf("Project = %q, want loop", got)
+	}
+	if got := (Summary{Cwd: "/home/u/Developer/loop"}).Project(); got != "loop" {
+		t.Fatalf("plain Project = %q", got)
+	}
+	if got := CloudSessionID(wt.Cwd); got != "session_01ABC" {
+		t.Fatalf("CloudSessionID = %q", got)
+	}
+	if got := CloudSessionID("/home/u/Developer/loop/.claude/worktrees/bridge-cse-01ABC"); got != "session_01ABC" {
+		t.Fatalf("dash CloudSessionID = %q", got)
+	}
+	if got := CloudSessionID("/home/u/Developer/loop"); got != "" {
+		t.Fatalf("non-worktree CloudSessionID = %q", got)
+	}
+}

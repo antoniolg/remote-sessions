@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"github.com/antoniolg/remote-sessions/internal/cloud"
 	"io"
 	"log"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"github.com/antoniolg/remote-sessions/internal/folders"
 	"github.com/antoniolg/remote-sessions/internal/launcher"
 	"github.com/antoniolg/remote-sessions/internal/transcripts"
+	"github.com/antoniolg/remote-sessions/internal/web"
 )
 
 type Server struct {
@@ -28,6 +30,8 @@ type Server struct {
 	Store    *transcripts.Store
 	Agents   *claude.Agents
 	Launcher *launcher.Launcher
+	// Titles has the names the Claude app shows for its sessions (nil: transcript titles only).
+	Titles *cloud.Titles
 	// Home limits the folders a phone can browse and start sessions in (the user's home by default).
 	Home string
 }
@@ -69,7 +73,42 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/sessions/{id}/messages", s.auth(s.messages))
 	mux.HandleFunc("POST /v1/sessions/{id}/remote-control", s.auth(s.connect))
 	mux.HandleFunc("DELETE /v1/sessions/{id}/remote-control", s.auth(s.disconnect))
-	return logRequests(mux)
+	// The browser client (PWA): public files, the token stays in the browser.
+	mux.Handle("GET /app/", web.Handler())
+	mux.Handle("GET /{$}", http.RedirectHandler("/app/", http.StatusFound))
+	return logRequests(s.allowCrossOrigin(mux))
+}
+
+// allowCrossOrigin lets a browser client served by another paired computer call this API.
+// The token travels in the Authorization header, never in a cookie, so any origin may ask:
+// without the token every /v1/ call still answers 401. /health needs no token, so it is
+// shared cross-origin only with one: other websites cannot read this computer's name.
+func (s *Server) allowCrossOrigin(next http.Handler) http.Handler {
+	expected := []byte("Bearer " + s.Token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" && !strings.HasPrefix(r.URL.Path, "/v1/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		header := w.Header()
+		preflight := r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != ""
+		keyed := subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), expected) == 1
+		if preflight || r.URL.Path != "/health" || keyed {
+			header.Set("Access-Control-Allow-Origin", "*")
+		}
+		if preflight && r.Header.Get("Access-Control-Request-Method") != "" {
+			header.Set("Access-Control-Allow-Methods", "GET, POST, DELETE")
+			header.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			header.Set("Access-Control-Max-Age", "600")
+			// Chrome's Private Network Access asks before a page reaches a LAN address.
+			if r.Header.Get("Access-Control-Request-Private-Network") == "true" {
+				header.Set("Access-Control-Allow-Private-Network", "true")
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
@@ -87,10 +126,18 @@ func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": s.ID, "name": s.Name, "version": s.Version})
 }
 
+// title is the name the Claude app shows for a session it started, else the transcript's title.
+func (s *Server) title(summary transcripts.Summary) string {
+	if title := s.Titles.Title(transcripts.CloudSessionID(summary.Cwd)); title != "" {
+		return transcripts.Clip(title, 120)
+	}
+	return summary.Title()
+}
+
 func (s *Server) present(summary transcripts.Summary, agents map[string]claude.Agent) session {
 	out := session{
 		ID:         summary.ID,
-		Title:      summary.Title(),
+		Title:      s.title(summary),
 		LastPrompt: nullable(transcripts.Clip(summary.LastPrompt, 200)),
 		Cwd:        nullable(summary.Cwd),
 		Project:    nullable(summary.Project()),
@@ -131,12 +178,13 @@ func openRemoteURL(summary transcripts.Summary, agent claude.Agent) string {
 	return ""
 }
 
-func (s *Server) list(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	summaries, err := s.Store.List()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "Could not read the Claude Code conversations: "+err.Error())
 		return
 	}
+	s.Titles.Refresh(r.Context())
 	agents := s.Agents.Running()
 	sessions := make([]session, 0, len(summaries))
 	for _, summary := range summaries {

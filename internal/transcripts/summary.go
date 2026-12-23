@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -63,12 +64,32 @@ func (s Summary) RemoteDroppedSince(since time.Time) bool {
 	return s.RemoteOffAt.After(since) && s.RemoteOffAt.After(s.RemoteOnAt)
 }
 
-// Project is the last path component of the working directory.
+// Project is the last path component of the working directory, or the repository's for a git
+// worktree under .claude/worktrees (where the Claude app starts its sessions).
 func (s Summary) Project() string {
 	if s.Cwd == "" {
 		return ""
 	}
-	return filepath.Base(filepath.FromSlash(strings.ReplaceAll(s.Cwd, "\\", "/")))
+	dir := filepath.FromSlash(strings.ReplaceAll(s.Cwd, "\\", "/"))
+	if worktrees := filepath.Dir(dir); filepath.Base(worktrees) == "worktrees" && filepath.Base(filepath.Dir(worktrees)) == ".claude" {
+		return filepath.Base(filepath.Dir(filepath.Dir(worktrees)))
+	}
+	return filepath.Base(dir)
+}
+
+// bridgeWorktree matches the worktree the Claude app creates for a Remote Control session
+// (".claude/worktrees/bridge-cse_<id>", sometimes with a dash), where <id> is its claude.ai id.
+var bridgeWorktree = regexp.MustCompile(`^bridge-cse[_-]([A-Za-z0-9]+)$`)
+
+// CloudSessionID returns the claude.ai id ("session_…") of a session the Claude app started in
+// its own worktree, or "" for any other folder.
+func CloudSessionID(cwd string) string {
+	dir := filepath.FromSlash(strings.ReplaceAll(cwd, "\\", "/"))
+	m := bridgeWorktree.FindStringSubmatch(filepath.Base(dir))
+	if m == nil || filepath.Base(filepath.Dir(dir)) != "worktrees" {
+		return ""
+	}
+	return "session_" + m[1]
 }
 
 // Clip collapses whitespace and cuts text to max runes with an ellipsis.
